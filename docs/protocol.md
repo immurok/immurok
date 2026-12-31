@@ -191,7 +191,7 @@ Key categories: `0` = SSH, `1` = OTP, `2` = API.
 
 | Command | Code | Direction | Payload | Response |
 |---------|------|-----------|---------|----------|
-| KEY_COUNT | `0x60` | App -> Device | `[cat:1B]` | `[0x00][count:1B]` |
+| KEY_COUNT | `0x60` | App -> Device | `[cat:1B]` | `[0x00][count:1B][checksum:4B LE]` |
 | KEY_READ | `0x61` | App -> Device | `[cat:1B][idx:1B][off:1B]` | `[0x00][total_lo:1B][off:1B][data:<=59B]` or `[0x11]` (FP-gated for API secret) |
 | KEY_WRITE | `0x62` | App -> Device | `[cat:1B][idx:1B][off:1B][data:<=59B]` | `[0x00]` |
 | KEY_DELETE | `0x63` | App -> Device | `[cat:1B][idx:1B]` | `[0x00]` or `[0x11]` (FP-gated) |
@@ -201,8 +201,33 @@ Key categories: `0` = SSH, `1` = OTP, `2` = API.
 | KEY_GENERATE | `0x67` | App -> Device | `[cat(0):1B][name:16B]` | `[0x00][size:1B][idx:1B]` or `[0x11]` (FP-gated) |
 | KEY_RESULT | `0x68` | App -> Device | `[off:1B]` | `[0x00][total:1B][off:1B][data:<=59B]` |
 | KEY_OTP_GET | `0x69` | App -> Device | `[idx:1B][ts:4B LE]` | `[0x00][code:6B]` or `[0x11]` (FP-gated) |
+| KEY_INFO | `0x6A` | App -> Device | `[idx:1B]` | `[0x00][algorithm:1B]` |
+| KEY_WRITE_EXT | `0x6B` | App -> Device | `[idx:1B][algorithm:1B][off:1B][data:<=59B]` | `[0x00]` |
+| KEY_GENERATE_EXT | `0x6C` | App -> Device | `[algorithm:1B][name:16B]` | `[0x00][public_size:1B][idx:1B]` or `[0x11]` (FP-gated) |
+| KEY_SIGN_EXT | `0x6D` | App -> Device | P-384: `[idx][1][0][SHA384_digest:48B]`; Ed25519: `[idx][2][1]` | P-384: `[0x00][96]`; Ed25519: `[0x12]` (stream ready); either may return `[0x11]` (FP-gated) |
+| KEY_SIGN_DATA | `0x6E` | App -> Device | `[phase:1B][offset:4B LE][data:<=50B]` | `[0x00]`; final phase returns `[0x00][64]` |
 
-Key read privacy: SSH keys return only 80 B (private key bytes masked); OTP keys return only 60 B (secret masked). API key reads at offset >= 32 (secret region) return `WAIT_FP` and require fingerprint verification before data is returned.
+SSH algorithm IDs are `0` = legacy P-256, `1` = P-384, and `2` = Ed25519.
+The existing P-256 key format and 32-entry limit are unchanged. Up to 12
+P-384/Ed25519 records use the reserved 0x7400–0x7FFF DataFlash pages, for a
+maximum of 44 SSH entries. Extension entries follow the legacy P-256 entries
+in the logical index space; adding or deleting keys can therefore change
+indices, so clients should sync using KEY_COUNT's checksum.
+
+Key read privacy: P-256 returns only 80 B (name + public key), P-384 112 B,
+and Ed25519 48 B; private key bytes are never exposed. OTP keys return only
+60 B (secret masked). API key reads at offset >= 32 (secret region) return
+`WAIT_FP` and require fingerprint verification before data is returned.
+
+P-384 sign requests provide the SHA-384 digest of the original SSH agent
+message and return the 96-byte raw `r || s` signature in big-endian form.
+Ed25519 signs the original message. The app streams that message twice:
+phase 1 sends first-pass chunks, phase 2 finishes the first pass, phase 3
+sends second-pass chunks from offset zero, and phase 4 finishes the signature.
+Offsets are absolute offsets within each pass, chunks contain 1–50 bytes, and
+the message limit is 65,536 bytes. The device aborts an incomplete stream
+after 30 seconds, on malformed/out-of-order chunks, `GATE_CANCEL`, or BLE
+disconnect. After phase 4, clients read the 64-byte signature with KEY_RESULT.
 
 ---
 
